@@ -7,7 +7,7 @@ local job_queue = require("ledge.job_queue")
 
 
 local _M = {
-    _VERSION = "2.7.0",
+    _VERSION = "2.8.0",
 }
 
 local mt = { __index = _M }

@@ -8,7 +8,7 @@ local zlib = require("ffi-zlib")
 
 
 local _M = {
-    _VERSION = "2.7.0",
+    _VERSION = "2.8.0",
 }
 
 

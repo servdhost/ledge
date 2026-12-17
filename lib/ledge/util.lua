@@ -30,7 +30,7 @@ if not ok then ngx.log(ngx.ERR, err) end
 
 
 local _M = {
-    _VERSION = "2.7.0",
+    _VERSION = "2.8.0",
     string = {},
     table = {},
     mt = {},

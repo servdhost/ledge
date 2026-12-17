@@ -1,5 +1,5 @@
 local _M = {
-    _VERSION = "2.7.0",
+    _VERSION = "2.8.0",
 }
 
 -- Attempts to set a lock key in redis. The lock will expire after

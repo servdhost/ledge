@@ -7,7 +7,7 @@ local ngx_ERR = ngx.ERR
 local math_min = math.min
 
 local _M = {
-    _VERSION = "2.7.0",
+    _VERSION = "2.8.0",
 }
 
 
