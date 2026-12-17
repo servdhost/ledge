@@ -1,0 +1,69 @@
+{
+  "run": "regression-fix",
+  "scenario": "regression",
+  "duration_s": 920.4,
+  "samples": 184,
+  "df": {
+    "maxmemory": 268435456,
+    "container_limit": 629145600,
+    "peak_used_memory": 241605424,
+    "peak_rss": 289026048,
+    "peak_container_memory": 332009472,
+    "final_used_memory": 241367080,
+    "final_rss": 288903168,
+    "peak_rss_over_maxmemory": 1.077,
+    "peak_rss_over_used": 1.281,
+    "final_rss_over_used": 1.197,
+    "oom_rejections": 0,
+    "first_oom_s": null,
+    "evicted_keys": 389843,
+    "hard_evictions": 0,
+    "final_keys": 577897,
+    "peak_tiered_entries_bytes": 2579567128,
+    "final_tiered_entries": 51897,
+    "final_tiered_entries_bytes": 1972275325,
+    "final_string_ram": 37152768,
+    "final_tiered_share": 0.982,
+    "final_ram_per_key": 418,
+    "peak_disk_allocated": 2953338880,
+    "final_disk_allocated": 2953338880,
+    "restarts": 0,
+    "oom_killed": false,
+    "down_samples": 0
+  },
+  "nginx": {
+    "replicas": 2,
+    "peak_container_memory": 33017856,
+    "peak_worker_rss": 25624576,
+    "peak_lua_heap": 8701337.6,
+    "final_worker_rss": 24682496,
+    "restarts": 0
+  },
+  "logs": {
+    "oom_errors": 0,
+    "errors": 403,
+    "top_messages": [
+      [
+        "[error] [lua] worker.lua:N: run_job(): could not load job ID: nil, context: ngx.timer",
+        401
+      ],
+      [
+        "[error] [lua] job_queue.lua:N: fail_or_retry(): job ID (ledge_revalidate) failed, retrying (attempt N): Revalidation headers are missing, presumed evicted.nil, context: ngx.timer",
+        1
+      ],
+      [
+        "[error] [lua] job_queue.lua:N: fail_or_retry(): job ID (ledge_revalidate) failed permanently: Revalidation headers are missing, presumed evicted.nil, context: ngx.timer",
+        1
+      ]
+    ]
+  },
+  "k6": {
+    "requests": 225001,
+    "rps": 250.0,
+    "hit_ratio": 0.449,
+    "server_errors": 0,
+    "p50_ms": 48.3,
+    "p95_ms": 81.3,
+    "dropped_iterations": 0
+  }
+}

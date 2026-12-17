@@ -1,0 +1,41 @@
+{
+  "limits": {
+    "df.oom_rejections": {
+      "max": 0
+    },
+    "logs.oom_errors": {
+      "max": 0
+    },
+    "df.restarts": {
+      "max": 0
+    },
+    "df.down_samples": {
+      "max": 0
+    },
+    "nginx.restarts": {
+      "max": 0
+    },
+    "k6.server_errors": {
+      "max": 0
+    },
+    "df.peak_rss_over_maxmemory": {
+      "max": 1.15
+    },
+    "df.final_tiered_share": {
+      "min": 0.9
+    },
+    "nginx.peak_worker_rss": {
+      "max": 50331648
+    },
+    "k6.hit_ratio": {
+      "min": 0.4
+    }
+  },
+  "compare": {
+    "df.peak_rss": 0.1,
+    "df.final_ram_per_key": 0.1,
+    "nginx.peak_worker_rss": 0.15,
+    "nginx.peak_lua_heap": 0.25,
+    "k6.p95_ms": 0.25
+  }
+}

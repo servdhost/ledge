@@ -820,9 +820,27 @@ local function save_to_cache(self, res)
             end
 
             ok, e = redis:exec()
+            if ok and ok ~= ngx_null then
+                -- DragonflyDB runs (and can refuse, e.g. when out of memory)
+                -- each queued command at EXEC, so a committed transaction
+                -- can still hold errors. Treat that as a failure.
+                for _, reply in ipairs(ok) do
+                    if type(reply) == "table" and reply[1] == false then
+                        ok, e = nil, "transaction partly failed: " ..
+                            tostring(reply[2])
+                        break
+                    end
+                end
+            end
             if not ok or ok == ngx_null then
                 if e then
                     ngx_log(ngx_ERR, "failed to complete transaction: ", e)
+                    -- The metadata may be partly written: drop the new
+                    -- entity, so the next request is a clean miss.
+                    local _, del_err = storage:delete(res.entity_id)
+                    if del_err then
+                        ngx_log(ngx_ERR, "failed to cleanup storage: ", del_err)
+                    end
                 else
                     -- Transaction likely failed due to watch on main key
                     -- Tell storage to clean up too

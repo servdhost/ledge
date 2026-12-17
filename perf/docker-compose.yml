@@ -1,0 +1,118 @@
+# Ledge memory / load lab: OpenResty + ledge (this checkout's lib/), DragonflyDB
+# with tiered storage, a synthetic origin standing in for Craft/PHP, and k6.
+#
+# Normally driven by perf/run.sh, which loads a scenario file and sets the
+# variables below. See perf/README.md.
+
+name: ledgeperf
+
+services:
+    # The tiered store volume must belong to the dfly user (uid 999), as the
+    # pod's fsGroup does in production.
+    dragonfly-init:
+        image: alpine:3
+        command: ["sh", "-c", "chown -R 999:999 /var/data/dragonfly-tiered"]
+        volumes:
+            - tiered:/var/data/dragonfly-tiered
+
+    dragonfly:
+        image: ghcr.io/dragonflydb/dragonfly:${DF_VERSION:-v2.0.2}
+        depends_on:
+            dragonfly-init:
+                condition: service_completed_successfully
+        # DF_FLAGS picks a flag set from perf/dragonfly/. DF_EXTRA_FLAGS is
+        # appended after it, so it overrides individual flags.
+        entrypoint:
+            - /usr/bin/tini
+            - --
+            - /bin/sh
+            - -c
+            - exec entrypoint.sh dragonfly --logtostderr --flagfile=/etc/dragonfly/$$DF_FLAGS.flags $$DF_EXTRA_FLAGS
+        environment:
+            DF_FLAGS: ${DF_FLAGS:-prod}
+            DF_EXTRA_FLAGS: ${DF_EXTRA_FLAGS:-}
+        volumes:
+            - ./dragonfly:/etc/dragonfly:ro
+            - tiered:/var/data/dragonfly-tiered
+        # Container memory limit, as the pod's limits.memory. No swap, as in
+        # Kubernetes, so going over the limit gets the container OOM-killed.
+        mem_limit: ${DF_MEM_LIMIT:-1200m}
+        memswap_limit: ${DF_MEM_LIMIT:-1200m}
+        # Restart after an OOM kill, as Kubernetes would. The monitor counts
+        # restarts.
+        restart: unless-stopped
+        # Tiered storage needs io_uring, which Docker's default seccomp
+        # profile blocks.
+        security_opt:
+            - seccomp=unconfined
+        ulimits:
+            memlock: -1
+        ports:
+            - "${DF_HOST_PORT:-16379}:6379"
+
+    # Stands in for Craft + PHP-FPM: deterministic HTML pages whose sizes
+    # follow dim-platform's production distribution. See origin/lua/origin.lua.
+    origin:
+        image: openresty/openresty:1.31.1.1-alpine-fat
+        volumes:
+            - ./origin/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro
+            - ./origin/lua:/opt/origin:ro
+        environment:
+            ORIGIN_DELAY_MS: ${ORIGIN_DELAY_MS:-40}
+            ORIGIN_JITTER_MS: ${ORIGIN_JITTER_MS:-40}
+            ORIGIN_RAW_RATIO: ${ORIGIN_RAW_RATIO:-4.2}
+            ORIGIN_LARGE_SHARE: ${ORIGIN_LARGE_SHARE:-0}
+            ORIGIN_LARGE_MAX: ${ORIGIN_LARGE_MAX:-4000000}
+
+    # nginx + ledge, configured like a production pod (one worker process).
+    # Scale with NGINX_REPLICAS: production runs several pods against one
+    # Dragonfly.
+    nginx:
+        build: ./nginx
+        depends_on:
+            - dragonfly
+            - origin
+        volumes:
+            - ${LEDGE_LIB:-../lib}:/opt/ledge/lib:ro
+            - ./nginx/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro
+            - ./nginx/lua:/opt/perf/lua:ro
+        environment:
+            REDIS_URL: ${REDIS_URL:-redis://dragonfly:6379/10}
+            JOBS_DB: ${JOBS_DB:-10}
+            CACHE_TTL: ${CACHE_TTL:-origin}
+            INCLUDE_GET: ${INCLUDE_GET:-0}
+            CACHE_ERRORS_TTL: ${CACHE_ERRORS_TTL:-120}
+            KEEP_CACHE_FOR: ${KEEP_CACHE_FOR:-2419200}
+            MAX_SIZE: ${MAX_SIZE:-5242880}
+            BUFFER_SIZE: ${BUFFER_SIZE:-65536}
+            ESI_ENABLED: ${ESI_ENABLED:-0}
+            STATIC_BACKUP: ${STATIC_BACKUP:-0}
+        deploy:
+            replicas: ${NGINX_REPLICAS:-1}
+        ports:
+            - "${NGINX_HOST_PORTS:-18080-18089}:8080"
+
+    # Traffic generator. Not started by `up`; run.sh runs it with
+    # `docker compose run`.
+    k6:
+        image: grafana/k6:latest
+        profiles: ["load"]
+        volumes:
+            - ./k6:/scripts:ro
+            - ./runs:/runs
+        environment:
+            RUN_ID: ${RUN_ID:-adhoc}
+            TARGET: ${TARGET:-http://nginx:8080}
+            RPS: ${RPS:-100}
+            DURATION: ${DURATION:-10m}
+            SEED: ${SEED:-1}
+            TAIL_SHARE: ${TAIL_SHARE:-0.55}
+            TAIL_SPACE: ${TAIL_SPACE:-770000}
+            HOT_ARTICLES: ${HOT_ARTICLES:-300}
+            GZIP_SHARE: ${GZIP_SHARE:-0.85}
+            HEAD_SHARE: ${HEAD_SHARE:-0.015}
+            PURGE_SHARE: ${PURGE_SHARE:-0.002}
+            MAX_VUS: ${MAX_VUS:-400}
+
+volumes:
+    tiered:

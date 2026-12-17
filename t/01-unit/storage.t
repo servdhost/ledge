@@ -601,7 +601,7 @@ body is larger than 8 bytes
 [error]
 
 
-=== TEST 8: Keys will remain on failure when transactions are not available
+=== TEST 8: No keys are left behind on failure when transactions are not available
 --- http_config eval: $::HttpConfig
 --- config
 location /storage {
@@ -639,20 +639,16 @@ location /storage {
         assert(storage:connect(config.params),
             "storage:connect should return positively")
 
-        -- storage:exists() now correctly reports false here - body_esi
-        -- is only ever written once, at a successful EOF, which this
-        -- write never reached, so the entity is genuinely incomplete.
-        -- But the orphaned body key itself (holding the one chunk that
-        -- did write before the connection died) could not be cleaned up
-        -- (the best-effort delete attempt also hit the dead connection),
-        -- so it remains - prove that directly.
+        -- The body is only written once it has fully arrived, and the
+        -- connection died before then, so nothing at all was written:
+        -- no entity, and no orphaned body key either.
         assert(not storage:exists(res.entity_id),
-            "entity should not report as existing (it's incomplete)")
+            "entity should not exist")
 
         local exists, err = storage.redis:exists(
             "ledge:entity:{" .. res.entity_id .. "}:body"
         )
-        assert(exists == 1, "orphaned body key should remain")
+        assert(exists == 0, "no orphaned body key should remain")
     }
 }
 --- request eval
@@ -1233,6 +1229,82 @@ redis OK",
     "123:nil:false
 wrote 3 bytes
 redis_notransact OK",
+]
+--- no_error_log
+[error]
+
+
+=== TEST 17: A write the store refuses (e.g. out of memory) calls onfailure and leaves no entity
+--- http_config eval: $::HttpConfig
+--- config
+location /storage {
+    content_by_lua_block {
+        local backend = ngx.req.get_uri_args()["backend"]
+        local config = get_backend(backend)
+
+        local storage = require(config.module).new()
+        assert(storage:connect(config.params),
+            "storage:connect should return positively")
+
+        local res = _res.new("00017-" .. backend)
+        res.body_reader = get_source({
+            { "123", nil, false },
+            { "456", nil, false },
+        })
+
+        -- Have the store refuse the body's SET, as DragonflyDB does when it
+        -- is out of memory: the commands really run, but the reply says the
+        -- SET failed. Inside a transaction EXEC still succeeds, with the
+        -- error as one element of its result.
+        local redis = storage.redis
+        local commit_pipeline = redis.commit_pipeline
+        redis.commit_pipeline = function(self)
+            local replies, err = commit_pipeline(self)
+            if not replies then return replies, err end
+            local oom = { false, "Out of memory" }
+            if #replies == 4 then
+                replies[4][1] = oom
+            else
+                replies[1] = oom
+            end
+            return replies
+        end
+
+        res.body_reader = storage:get_writer(
+            res, 60,
+            success_handler,
+            failure_handler
+        )
+        sink(res.body_reader)
+        redis.commit_pipeline = nil
+
+        assert(not storage:exists(res.entity_id),
+            "entity should not exist")
+        local exists = storage.redis:exists(
+            "ledge:entity:{" .. res.entity_id .. "}:body"
+        )
+        assert(exists == 0, "no body key should remain")
+        exists = storage.redis:exists(
+            "ledge:entity:{" .. res.entity_id .. "}:body_esi"
+        )
+        assert(exists == 0, "no body_esi key should remain")
+    }
+}
+--- request eval
+[
+    "GET /storage?backend=redis",
+    "GET /storage?backend=redis_notransact",
+]
+--- response_body eval
+[
+    "123:nil:false
+456:nil:false
+error writing: Out of memory
+",
+    "123:nil:false
+456:nil:false
+error writing: Out of memory
+",
 ]
 --- no_error_log
 [error]

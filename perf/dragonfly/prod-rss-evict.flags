@@ -1,0 +1,13 @@
+--maxmemory=800MB
+--tiered_prefix=/var/data/dragonfly-tiered/tiered_store
+--tiered_max_file_size=3GB
+--cache_mode=true
+--bind=0.0.0.0
+--proactor_threads=1
+--tiered_offload_threshold=0.7
+--tiered_max_pending_stash_bytes=5MB
+--pipeline_squash=0
+--tiered_min_value_size=4096
+--tiered_experimental_cooling=false
+--tiered_upload_threshold=0.4
+--enable_heartbeat_rss_eviction=true

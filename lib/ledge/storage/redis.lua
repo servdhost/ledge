@@ -1,7 +1,7 @@
 local redis_connector = require "resty.redis.connector"
 
-local tostring, pairs, next, unpack, setmetatable =
-      tostring, pairs, next, unpack, setmetatable
+local tostring, pairs, ipairs, next, unpack, setmetatable, type =
+      tostring, pairs, ipairs, next, unpack, setmetatable, type
 
 local ngx_null = ngx.null
 local ngx_log = ngx.log
@@ -9,6 +9,8 @@ local ngx_ERR = ngx.ERR
 local ngx_WARN = ngx.WARN
 
 local tbl_insert = table.insert
+local tbl_concat = table.concat
+local math_ceil = math.ceil
 local tbl_copy_merge_defaults = require("ledge.util").table.copy_merge_defaults
 local fixed_field_metatable = require("ledge.util").mt.fixed_field_metatable
 local get_fixed_field_metatable_proxy =
@@ -38,11 +40,11 @@ local KEY_PREFIX = "ledge:entity:"
 
 -- Returns the Redis keys for entity_id.
 --
--- The body is stored as a single Redis string, built up with APPEND as
--- chunks arrive and read back with GETRANGE, rather than as a list - so
--- the whole entity is one plain string value, eligible for tiering to
--- disk under backends (e.g. DragonflyDB) which only support this for
--- strings, not lists/hashes/etc.
+-- The body is stored as a single Redis string, written with one SET once
+-- the whole body has arrived (see get_writer) and read back with GETRANGE,
+-- rather than as a list - so the whole entity is one plain string value,
+-- eligible for tiering to disk under backends (e.g. DragonflyDB) which only
+-- support this for strings, not lists/hashes/etc.
 --
 -- has_esi records whether *any* chunk contained ESI markup when the body
 -- was originally scanned, for the entity as a whole rather than per
@@ -68,7 +70,6 @@ function _M.new()
         params = {},
 
         _reader_cursor = 0,
-        _keys_created = false,
     }, get_fixed_field_metatable_proxy(_M))
 end
 
@@ -104,7 +105,6 @@ end
 -- @param   table   Module instance (self)
 function _M.close(self)
     self._reader_cursor = 0
-    self._keys_created = false
 
     local redis = self.redis
     if redis then
@@ -315,30 +315,99 @@ function _M.get_reader(self, res)
 end
 
 
--- Writes a given chunk onto the body string.
-local function write_chunk(self, entity_keys, chunk, ttl)
-    local redis = self.redis
-
-    local ok, e = redis:append(entity_keys.body, chunk)
-    if not ok then return nil, e end
-
-    -- If this is the first write, set expiration too (a string's TTL, once
-    -- set, applies regardless of how many further APPENDs extend it).
-    if not self._keys_created then
-        self._keys_created = true
-
-        ok, e = redis:expire(entity_keys.body, ttl)
-        if not ok then return nil, e end
+-- Returns the error from a reply, or nil if the reply is not an error.
+-- lua-resty-redis returns error replies inside a pipeline or an EXEC result
+-- as { false, err }.
+local function reply_error(reply)
+    if reply == nil then
+        return "no reply"
+    elseif type(reply) == "table" and reply[1] == false then
+        return reply[2] or "error reply"
     end
-
-    return true, nil
 end
 
 
--- Returns an iterator which writes chunks to cache as they are read from
--- reader belonging to the repsonse object.
--- If we cross the maxsize boundary, or error for any reason, we just
--- keep yielding chunks to be served, after having removed the cache entry.
+-- Sends a complete body and its has_esi flag, each with one SET, in a
+-- single round trip. Returns true, or nil and an error if any part failed.
+--
+-- Every reply is checked, not just EXEC's: DragonflyDB checks memory limits
+-- when a queued command runs, not when it is queued, so under memory
+-- pressure EXEC succeeds while a SET inside it was refused with "Out of
+-- memory". (Redis refuses at queue time, and EXEC then fails with
+-- EXECABORT.)
+local function send_body(self, entity_keys, body, esi, ttl)
+    local redis = self.redis
+    local transaction = self.params.supports_transactions
+
+    redis:init_pipeline(transaction and 4 or 2)
+    if transaction then redis:multi() end
+    redis:set(entity_keys.body, body, "EX", ttl)
+    redis:set(entity_keys.body_esi, esi, "EX", ttl)
+    if transaction then redis:exec() end
+
+    local res, err = redis:commit_pipeline()
+    if not res then return nil, err end
+
+    for _, reply in ipairs(res) do
+        local e = reply_error(reply)
+        if e then return nil, e end
+    end
+
+    if transaction then
+        local exec = res[4]
+        if exec == ngx_null then
+            return nil, "transaction aborted"
+        end
+        for _, reply in ipairs(exec) do
+            local e = reply_error(reply)
+            if e then return nil, e end
+        end
+    end
+
+    return true
+end
+
+
+-- Writes a complete body to storage. On failure, tries to delete whatever
+-- part of it was written, so an entity is either whole or absent.
+local function write_body(self, entity_keys, body, has_esi, ttl)
+    if ttl < 1 then ttl = 1 end
+    ttl = math_ceil(ttl)
+
+    local ok, err = send_body(self, entity_keys, body, tostring(has_esi), ttl)
+    if not ok then
+        local deleted, del_err =
+            self.redis:del(entity_keys.body, entity_keys.body_esi)
+        if not deleted or deleted == ngx_null then
+            ngx_log(ngx_ERR, "failed to clean up entity: ", del_err)
+        end
+        return nil, err
+    end
+
+    return true
+end
+
+
+-- Returns an iterator which passes chunks through from the response's body
+-- reader, collecting them as they go, and writes the body to storage once it
+-- is complete.
+--
+-- The body is held in the nginx worker until then (up to max_size), and
+-- written with a single SET, rather than APPENDed to storage chunk by chunk
+-- inside a MULTI held open for the whole download. That means:
+--
+-- * Nothing is held in the store while the body streams. Before, every
+--   chunk sat in the connection's MULTI queue in Redis/DragonflyDB until
+--   EXEC, for as long as the upstream took to send it.
+-- * The store makes one allocation of the final size, instead of
+--   reallocating the string as each APPEND grows it. Under constant churn
+--   those reallocations fragment the allocator, so RSS drifts above
+--   used_memory; DragonflyDB refuses every write once RSS passes
+--   maxmemory * rss_oom_deny_ratio.
+-- * One round trip per body, instead of one per chunk.
+--
+-- If we cross the max_size boundary, or error for any reason, we drop what
+-- we've collected and keep yielding chunks to be served, writing nothing.
 --
 -- @param   table       Module instance (self)
 -- @param   table       Response object
@@ -347,92 +416,70 @@ end
 -- @param   function    onfailure callback
 -- @return  function    Iterator, returning chunk, err, has_esi for each call
 function _M.get_writer(self, res, ttl, onsuccess, onfailure)
-    local redis = self.redis
     local max_size = self.params.max_size
-    local supports_transactions = self.params.supports_transactions
-
-    local entity_id = res.entity_id
-    local entity_keys = entity_keys(entity_id)
+    local entity_keys = entity_keys(res.entity_id)
 
     local failed = false
     local failed_reason = ""
-    local transaction_open = false
+    local finished = false
 
+    local buffer = {}
+    local nchunks = 0
     local size = 0
     -- Whether any chunk was found (at fetch time) to contain ESI markup,
     -- for the entity as a whole - see entity_keys() above.
     local entity_has_esi = false
     local reader = res.body_reader
 
+    local function fail(reason)
+        failed = true
+        failed_reason = reason
+        buffer = nil  -- free it now; we keep serving regardless
+    end
+
     return function(buffer_size)
-        if not transaction_open and supports_transactions then
-            redis:multi()
-            transaction_open = true
-        end
-
         local chunk, err, has_esi = reader(buffer_size)
-        if not chunk and err then
-            failed = true
-            failed_reason = "upstream error: " .. err
+
+        if finished then
+            return chunk, err, has_esi
         end
 
-        if chunk and not failed then  -- We have something to write
+        if not chunk and err then
+            fail("upstream error: " .. err)
+        end
+
+        if chunk and not failed then  -- Collect it
             size = size + #chunk
             if has_esi then entity_has_esi = true end
 
             if max_size and size > max_size then
-                failed = true
-                failed_reason = "body is larger than " .. max_size .. " bytes"
+                fail("body is larger than " .. max_size .. " bytes")
             else
-                local ok, e = write_chunk(self, entity_keys, chunk, ttl)
+                nchunks = nchunks + 1
+                buffer[nchunks] = chunk
+            end
+
+        elseif not chunk then  -- We're finished
+            finished = true
+
+            if not failed and size > 0 then
+                -- A zero-length body has no entity at all, matching the
+                -- pre-write state.
+                local body = tbl_concat(buffer, "", 1, nchunks)
+                buffer = nil
+                local ok, e = write_body(self, entity_keys, body, entity_has_esi, ttl)
                 if not ok then
-                    failed = true
-                    failed_reason = "error writing: " .. tostring(e)
+                    fail("error writing: " .. tostring(e))
                 end
             end
 
-        elseif not chunk and not failed then  -- We're finished
-            -- Only record the (now fully known) has_esi flag if we
-            -- actually wrote something - a zero-length body has no
-            -- entity at all, matching the pre-write state.
-            if self._keys_created then
-                local ok, e = redis:set(
-                    entity_keys.body_esi, tostring(entity_has_esi)
-                )
+            if failed then
+                local ok, e = pcall(onfailure, failed_reason)
                 if not ok then ngx_log(ngx_ERR, e) end
-
-                ok, e = redis:expire(entity_keys.body_esi, ttl)
-                if not ok then ngx_log(ngx_ERR, e) end
-            end
-
-            if supports_transactions then
-                local ok, e = redis:exec() -- Commit
-
-                if not ok or ok == ngx_null then
-                    -- Transaction failed
-                    ok, e = pcall(onfailure, e)
-                    if not ok then ngx_log(ngx_ERR, e) end
-                end
-            end
-
-            -- All good, report success
-            local ok, e = pcall(onsuccess, size)
-            if not ok then ngx_log(ngx_ERR, e) end
-
-        elseif not chunk and failed then  -- We're finished, but failed
-            if supports_transactions then
-                redis:discard() -- Rollback
             else
-                -- Attempt to clean up manually (connection could be dead)
-                local ok, e = redis:del(
-                    entity_keys.body,
-                    entity_keys.body_esi
-                )
-                if not ok or ok == ngx_null then ngx_log(ngx_ERR, e) end
+                local ok, e = pcall(onsuccess, size)
+                if not ok then ngx_log(ngx_ERR, e) end
             end
-
-            local ok, e = pcall(onfailure, failed_reason)
-            if not ok then ngx_log(ngx_ERR, e) end
         end
 
         -- Always bubble up
