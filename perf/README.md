@@ -82,6 +82,36 @@ generator (slot N's is `ledgeperf<N>-k6`):
 docker kill -s INT ledgeperf-k6
 ```
 
+To see how a setup recovers from its worst case, have `tools/force.py` push
+it there at a set point in the run (same `SLOT` as the run):
+
+```bash
+perf/run.sh accelerated SLOT=1 RUN_ID=my-run &
+python3 perf/tools/force.py deny-ratio --run perf/runs/my-run --slot 1 --at 2250
+```
+
+- `deny-ratio` lowers `rss_oom_deny_ratio` to put the refusal line 5% below
+  Dragonfly's current RSS, so writes are refused, as when RSS crosses 1.25×
+  `maxmemory`.
+- `oom-kill` lowers the container's memory limit to 5% below Dragonfly's RSS,
+  so the kernel kills it, as when RSS reaches the pod's limit. Once it has
+  restarted, the original limit is put back.
+
+It logs what it did to `<run>/forced.log`. Without `--at` it acts at once.
+
+To see what RSS is made of, record Dragonfly's allocator figures next to a
+run. These are the data heap's live bytes and waste, the backing heap, and
+the rest. Then, on the idle stack, force a full defrag pass and a decommit:
+
+```bash
+perf/run.sh accelerated SLOT=1 RUN_ID=my-run &
+python3 perf/tools/allocstats.py --run perf/runs/my-run --slot 1
+python3 perf/tools/allocstats.py --run perf/runs/my-run --slot 1 --final   # after the run
+```
+
+The samples go to `<run>/allocator.jsonl`, and the final steps to
+`<run>/allocator-final.json`.
+
 Compare finished runs side by side:
 
 ```bash
@@ -91,7 +121,7 @@ python3 perf/tools/compare.py <run id> <run id> ...
 The stack stays up after a run so you can inspect it:
 
 ```bash
-redis-cli -p 16379 info memory                      # Dragonfly
+redis-cli -p 16379 info memory                      # Dragonfly (any Redis client)
 curl -H 'Host: www.dutchitchannel.nl' localhost:18080/   # nginx replica 1 (18081… for others)
 docker compose -f perf/docker-compose.yml down -v   # remove it all
 ```
@@ -107,6 +137,7 @@ Scenario files in `perf/scenarios/` set these. Defaults are production's.
 | `DF_VERSION` | `v2.0.2` | Dragonfly image tag |
 | `DF_FLAGS` | `prod` | Flag set: `perf/dragonfly/<name>.flags` |
 | `DF_EXTRA_FLAGS` | | Extra flags, applied after the flag set |
+| `DF_THP` | `on` | `off` runs Dragonfly through `dragonfly/thp-off.pl`, turning transparent huge pages off for its process |
 | `DF_MEM_LIMIT` | `1200m` | Dragonfly container memory limit (no swap); going over it gets the container OOM-killed and restarted |
 | `NGINX_REPLICAS` | `1` | nginx containers, each with one worker (production runs several pods against one Dragonfly) |
 | `CACHE_TTL` | `origin` | `staticCache.ttl`: `origin` (use the origin's Cache-Control, as dim-platform does), or seconds to override it with |
@@ -213,7 +244,8 @@ perf/
   run.sh                   runs a scenario end to end
   docker-compose.yml       the stack
   dragonfly/*.flags        Dragonfly flag sets: prod (production's), prod-rss-evict
-                           (production's with RSS-based eviction back on)
+                           (with RSS-based eviction back on), prod-no-rss-deny
+                           (without the refusal of writes at 1.25x RSS)
   nginx/                   OpenResty image, nginx.conf and Lua glue
   origin/                  synthetic origin
   k6/traffic.js            traffic model
@@ -223,5 +255,7 @@ perf/
   tools/report.py          report.html and summary.json
   tools/check.py           limits and baseline checks
   tools/compare.py         several runs' summaries side by side
+  tools/force.py           pushes a running scenario into its worst case
+  tools/allocstats.py      Dragonfly's allocator figures during and after a run
   FINDINGS.md              what the lab showed about the production errors
 ```

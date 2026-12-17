@@ -21,16 +21,21 @@ services:
             dragonfly-init:
                 condition: service_completed_successfully
         # DF_FLAGS picks a flag set from perf/dragonfly/. DF_EXTRA_FLAGS is
-        # appended after it, so it overrides individual flags.
+        # appended after it, so it overrides individual flags. DF_THP=off runs
+        # Dragonfly through thp-off.pl, which turns transparent huge pages off
+        # for its process.
         entrypoint:
             - /usr/bin/tini
             - --
             - /bin/sh
             - -c
-            - exec entrypoint.sh dragonfly --logtostderr --flagfile=/etc/dragonfly/$$DF_FLAGS.flags $$DF_EXTRA_FLAGS
+            - |
+              if [ "$$DF_THP" = off ]; then set -- perl /etc/dragonfly/thp-off.pl; else set --; fi
+              exec "$$@" entrypoint.sh dragonfly --logtostderr --flagfile=/etc/dragonfly/$$DF_FLAGS.flags $$DF_EXTRA_FLAGS
         environment:
             DF_FLAGS: ${DF_FLAGS:-prod}
             DF_EXTRA_FLAGS: ${DF_EXTRA_FLAGS:-}
+            DF_THP: ${DF_THP:-on}
         volumes:
             - ./dragonfly:/etc/dragonfly:ro
             - tiered:/var/data/dragonfly-tiered
